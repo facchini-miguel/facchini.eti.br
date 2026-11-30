@@ -1,0 +1,25 @@
+# The 7-day cooldown of the images a pull request brings to deploy/compose.yml (the VPS's nginx
+# and the builder's Python): every image it adds or changes must have been published at least 7
+# days ago. Dependabot already waits 7 days (dependabot.yml) when the registry gives a date; this
+# check also holds what comes without one, or by hand. The images are pinned to a version
+# (X.Y.Z-alpineA.B), not to a digest, so no digest is required. The "skip-cooldown" label (an
+# urgent fix the owner decided) turns the failure into a warning.
+#
+# It calls this repository's own copy of the shared workflow (reusable-image-age.yml, whose
+# source is facchini-miguel/arauto's), like lint.yml. The check shows as "image-age / image-age".
+name: Image age
+
+on:
+  pull_request:
+    # labeled/unlabeled: the skip-cooldown label runs the check again.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  image-age:
+    uses: ./.github/workflows/reusable-image-age.yml
+    with:
+      sources: |
+        compose deploy/compose.yml

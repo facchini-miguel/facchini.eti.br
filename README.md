@@ -13,8 +13,10 @@ under `/en/`.
   fetches `main` every 2 minutes and rebuilds the site on every new commit and every 10
   minutes, so each system shows its newest GitHub release; nginx serves it behind Dokploy's
   Traefik, and `facchini.eti.br` redirects to `www.facchini.eti.br`. A merge to `main` is live
-  within 2 minutes, with nothing else to run. GitHub Actions checks that the site builds, and
-  lints `construir.py` with ruff (`ruff.toml`: the classic rules, `E4, E7, E9, F`).
+  within 2 minutes, with nothing else to run. GitHub Actions checks that the site builds,
+  lints `construir.py` with ruff (`ruff.toml`: the classic rules, `E4, E7, E9, F`), and holds a
+  pull request whose `deploy/compose.yml` brings an image published less than 7 days ago
+  (`image-age.yml`; the `skip-cooldown` label turns it into a warning).
 - **Changing the server side** (`deploy/compose.yml`): run `deploy/apply.sh` from your machine
   (it needs `ssh vps`). It creates or updates the Compose in Dokploy, deploys it and checks
   the pages, the redirect and the HTTPS certificates.
