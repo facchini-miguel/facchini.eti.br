@@ -51,8 +51,9 @@ jobs:
           REQUIRE_DIGEST: ${{ inputs.require-digest }}
           IGNORE: ${{ inputs.ignore }}
           DAYS: ${{ inputs.days }}
+        # -I: Python never imports from the checkout, where a json.py would take the standard one's place.
         run: |
-          python3 - "$BASE" <<'IMAGE_AGE_PY'
+          python3 -I - "$BASE" <<'IMAGE_AGE_PY'
           #!/usr/bin/env python3
           """The 7-day cooldown of the images a pull request brings (the shared image-age check).
 
