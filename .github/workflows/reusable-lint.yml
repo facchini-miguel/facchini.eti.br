@@ -41,8 +41,9 @@ jobs:
       - name: Ruff, by hash
         env:
           RUFF_FROM: ${{ inputs.ruff-from }}
+        # -I: Python never imports from the checkout, where a venv.py would take the standard one's place.
         run: |
-          python3 -m venv "$RUNNER_TEMP/ruff"
+          python3 -I -m venv "$RUNNER_TEMP/ruff"
           if [ -n "$RUFF_FROM" ]; then
             # The ruff== line and its --hash (and comment) lines, up to the next package of the file.
             awk '/^ruff==/ {found = 1; print; next} found && /^[a-zA-Z]/ {exit} found {print}' "$RUFF_FROM" > "$RUNNER_TEMP/ruff.txt"
