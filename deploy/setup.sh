@@ -1,7 +1,12 @@
 #!/bin/bash
 # Creates or updates the site's Compose (deploy/compose.yml) in Dokploy, deploys it and checks
-# it. Runs ON the VPS as facchini (sudo without a password); deploy/apply.sh copies it there and
-# runs it. Safe to run again: it updates what exists.
+# it. Runs ON the VPS as facchini (sudo without a password): the VPS runs it by itself after a merge
+# that changes deploy/ (README, "Changing the server side"), and deploy/apply.sh copies it there and
+# runs it by hand. Safe to run again: it updates what exists.
+#
+#   setup.sh [--title <text>]   the title of Dokploy's deployment
+#
+# A line that starts with "   WARN: " is for the owner to read even when the run passes.
 #
 # The HTTPS certificates come from Let's Encrypt (Dokploy's Traefik) once the DNS of
 # www.facchini.eti.br and facchini.eti.br points to this server. Before that the site already
@@ -12,6 +17,18 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 STATE=${SITE_STATE:-$HOME/.site}
 WWW=www.facchini.eti.br
 APEX=facchini.eti.br
+
+title=setup.sh
+while [ $# -gt 0 ]; do
+  case $1 in
+    --title) title=${2:?--title needs a text}; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+# One deploy at a time on the VPS: its other deploy scripts take the same lock and say these words.
+exec 9>"${DEPLOY_LOCK:-$HOME/.vps-deploy.lock}"
+flock -n 9 || { echo "another deploy.sh is running" >&2; exit 1; }
 
 KEY=$(tr -d '[:space:]' < ~/.dokploy-api-key)
 api() {  # api <route> [json or @file]
@@ -73,20 +90,26 @@ rm -f /tmp/site-env.json
 echo "   saved in Dokploy"
 
 echo "== Deploy"
-deployments() {  # "<count> <status of the newest>" of this Compose's deployments
-  api "deployment.allByCompose?composeId=$ID" \
-    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d), d[0]["status"] if d else "-")'
+newest_deployment() {  # "<id> <status>" of this Compose's newest deployment
+  api "deployment.allByCompose?composeId=$ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)  # newest first
+print(d[0]["deploymentId"], d[0]["status"]) if d else print("- -")'
 }
 # Dokploy runs one deploy at a time: this one may wait behind another project's, so wait for a
-# NEW deployment to show up and finish, not for the Compose's status (still the last one's).
-before=$(deployments | cut -d' ' -f1)
-api compose.deploy "{\"composeId\":\"$ID\",\"title\":\"setup.sh\"}" >/dev/null
+# NEW deployment to show up and finish, not for the Compose's status (still the last one's). New is
+# told by its id: Dokploy keeps only the last ones, so their number stops growing.
+read -r before _ < <(newest_deployment)
+ID="$ID" TITLE="$title" json_file /tmp/site-deploy.json '{"composeId": os.environ["ID"], "title": os.environ["TITLE"]}'
+api compose.deploy @/tmp/site-deploy.json >/dev/null
+rm -f /tmp/site-deploy.json
 for _ in $(seq 1 120); do
-  read -r count newest < <(deployments)
-  [ "$count" -gt "$before" ] && [ "$newest" != running ] && [ "$newest" != queued ] && break
+  read -r newest status < <(newest_deployment)
+  [ "$newest" != "$before" ] && [ "$status" != running ] && [ "$status" != queued ] && break
   sleep 10
 done
-[ "$count" -gt "$before" ] && [ "$newest" = done ] || { echo "Dokploy's deploy: ${newest:-not started}" >&2; exit 1; }
+[ "$newest" != "$before" ] && [ "$status" = "done" ] \
+  || { echo "Dokploy's deploy: $([ "$newest" = "$before" ] && echo "did not start" || echo "$status")" >&2; exit 1; }
 APP=$(api "compose.one?composeId=$ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["appName"])')
 container() {  # container <service>: the running container of that service
   sudo docker ps -q --filter "label=com.docker.compose.project=$APP" \
@@ -110,7 +133,11 @@ check() {  # check <expected code> <description> <curl arguments...>
   shift 2
   code=$(curl -sk -m 20 -o /dev/null -w '%{http_code}' --resolve "$WWW:443:127.0.0.1" \
     --resolve "$APEX:443:127.0.0.1" --resolve "$WWW:80:127.0.0.1" --resolve "$APEX:80:127.0.0.1" "$@")
-  printf '   %-46s %s %s\n' "$what" "$code" "$([ "$code" = "$expected" ] && echo ok || echo "EXPECTED $expected")"
+  if [ "$code" = "$expected" ]; then
+    printf '   %-46s %s ok\n' "$what" "$code"
+  else
+    echo "   WARN: $what: $code (expected $expected)"
+  fi
 }
 check 200 "home page" "https://$WWW/"
 check 200 "Kaladrius's page" "https://$WWW/kaladrius/"
@@ -118,7 +145,11 @@ check 200 "sitemap.xml" "https://$WWW/sitemap.xml"
 check 301 "folder without the final /" "https://$WWW/sobre"
 check 301 "facchini.eti.br goes to www" "https://$APEX/kaladrius/"
 location=$(curl -sk -m 20 -o /dev/null -w '%{redirect_url}' --resolve "$APEX:443:127.0.0.1" "https://$APEX/kaladrius/")
-printf '   %-46s %s %s\n' "   to" "$location" "$([ "$location" = "https://$WWW/kaladrius/" ] && echo ok || echo "EXPECTED https://$WWW/kaladrius/")"
+if [ "$location" = "https://$WWW/kaladrius/" ]; then
+  printf '   %-46s %s ok\n' "   to" "$location"
+else
+  echo "   WARN: facchini.eti.br goes to '$location' (expected https://$WWW/kaladrius/)"
+fi
 # Dokploy's Traefik redirects every http request itself (301) before the site's router.
 check 301 "http goes to https" "http://$WWW/"
 
@@ -139,7 +170,7 @@ for host in "$WWW" "$APEX"; do
     pending="$pending $host"
     printf '   %-24s DNS %-16s points here, certificate pending\n' "$host" "$points"
   else
-    printf '   %-24s DNS %-16s NOT here yet: change it at Registro.br, then run this again\n' "$host" "$points"
+    echo "   WARN: $host: the DNS says '$points', not this server: change it at Registro.br, then run this again"
   fi
 done
 if [ -n "$pending" ]; then
@@ -151,7 +182,7 @@ if [ -n "$pending" ]; then
     if valid "$host"; then
       printf '   %-24s certificate ok\n' "$host"
     else
-      printf '   %-24s certificate still missing: see docker logs dokploy-traefik\n' "$host"
+      echo "   WARN: $host: the certificate is still missing: see docker logs dokploy-traefik"
     fi
   done
 fi

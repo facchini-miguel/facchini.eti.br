@@ -17,9 +17,12 @@ under `/en/`.
   lints `construir.py` with ruff (`ruff.toml`: the classic rules, `E4, E7, E9, F`), and holds a
   pull request whose `deploy/compose.yml` brings an image published less than 7 days ago
   (`image-age.yml`; the `skip-cooldown` label turns it into a warning).
-- **Changing the server side** (`deploy/compose.yml`): run `deploy/apply.sh` from your machine
-  (it needs `ssh vps`). It creates or updates the Compose in Dokploy, deploys it and checks
-  the pages, the redirect and the HTTPS certificates.
+- **Changing the server side** (`deploy/`): a pull request. After the owner merges it, with every
+  check green, the VPS runs `deploy/setup.sh` by itself within a few minutes: it creates or updates
+  the Compose in Dokploy, deploys it and checks the pages, the redirect and the HTTPS certificates.
+  The VPS asks GitHub; GitHub never reaches it. The result goes to the owner's Discord, and
+  Actions → **Aplicar** → `tudo` runs it again after a failure (only the owner's runs count). By
+  hand: `deploy/apply.sh` from a machine with `ssh vps`.
 
 ## Shared workflows of the public repositories
 
