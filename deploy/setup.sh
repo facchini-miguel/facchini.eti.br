@@ -132,7 +132,8 @@ check() {  # check <expected code> <description> <curl arguments...>
   local expected=$1 what=$2 code
   shift 2
   code=$(curl -sk -m 20 -o /dev/null -w '%{http_code}' --resolve "$WWW:443:127.0.0.1" \
-    --resolve "$APEX:443:127.0.0.1" --resolve "$WWW:80:127.0.0.1" --resolve "$APEX:80:127.0.0.1" "$@")
+    --resolve "$APEX:443:127.0.0.1" --resolve "$WWW:80:127.0.0.1" --resolve "$APEX:80:127.0.0.1" "$@") \
+    || true  # no answer: 000, said below
   if [ "$code" = "$expected" ]; then
     printf '   %-46s %s ok\n' "$what" "$code"
   else
@@ -144,7 +145,7 @@ check 200 "Kaladrius's page" "https://$WWW/kaladrius/"
 check 200 "sitemap.xml" "https://$WWW/sitemap.xml"
 check 301 "folder without the final /" "https://$WWW/sobre"
 check 301 "facchini.eti.br goes to www" "https://$APEX/kaladrius/"
-location=$(curl -sk -m 20 -o /dev/null -w '%{redirect_url}' --resolve "$APEX:443:127.0.0.1" "https://$APEX/kaladrius/")
+location=$(curl -sk -m 20 -o /dev/null -w '%{redirect_url}' --resolve "$APEX:443:127.0.0.1" "https://$APEX/kaladrius/") || true
 if [ "$location" = "https://$WWW/kaladrius/" ]; then
   printf '   %-46s %s ok\n' "   to" "$location"
 else
@@ -161,9 +162,9 @@ valid() {  # valid <host>: Traefik here serves a certificate curl trusts for it
 pending=""
 # Asked to the domain's own name servers, as Let's Encrypt does: this server's resolver may keep
 # the old address for up to the records' TTL (an hour).
-nameserver=$(dig +short NS "$APEX" | head -1)
+nameserver=$(dig +short NS "$APEX" | head -1) || true  # no answer: the default below
 for host in "$WWW" "$APEX"; do
-  points=$(dig +short A "$host" @"${nameserver:-a.sec.dns.br}" | tail -1)
+  points=$(dig +short A "$host" @"${nameserver:-a.sec.dns.br}" | tail -1) || true
   if valid "$host"; then
     printf '   %-24s DNS %-16s certificate ok\n' "$host" "$points"
   elif [[ "$here" == *" $points "* ]]; then
