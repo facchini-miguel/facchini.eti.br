@@ -16,7 +16,8 @@ under `/en/`.
   within 2 minutes, with nothing else to run. GitHub Actions checks that the site builds,
   lints `construir.py` with ruff (`ruff.toml`: the classic rules, `E4, E7, E9, F`), and holds a
   pull request whose `deploy/compose.yml` brings an image published less than 7 days ago
-  (`image-age.yml`; the `skip-cooldown` label turns it into a warning).
+  (`image-age.yml`) or a Python package that young (`package-age.yml`); the `skip-cooldown` label
+  turns either into a warning.
 - **Changing the server side** (`deploy/`): a pull request. After the owner merges it, with every
   check green, the VPS runs `deploy/setup.sh` by itself within a few minutes: it creates or updates
   the Compose in Dokploy, deploys it and checks the pages, the redirect and the HTTPS certificates.
@@ -26,7 +27,7 @@ under `/en/`.
 
 ## Shared workflows of the public repositories
 
-`.github/workflows/reusable-lint.yml` and `reusable-image-age.yml` are copies, for the owner's
+`.github/workflows/reusable-lint.yml`, `reusable-image-age.yml` and `reusable-package-age.yml` are copies, for the owner's
 public repositories (Kaladrius, this one), of the shared workflows of facchini-miguel/arauto,
 which is private: a public repository cannot call a private one's workflows. The owner decided
 it: "coloca o que o ci faz no facchini.eti.br, ele fica para os publicos ... e para o privado,
