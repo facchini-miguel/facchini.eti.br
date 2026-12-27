@@ -1,0 +1,399 @@
+# For the owner's PUBLIC repositories: a copy of the shared package-age check (the 7-day cooldown of the
+# Python, npm and Rust packages a pull request brings, ci/package_age.py embedded), whose source is
+# facchini-miguel/arauto's .github/workflows/reusable-package-age.yml (private). A public repository
+# cannot call a private one's workflows, so the public ones call this copy:
+#
+#   uses: facchini-miguel/facchini.eti.br/.github/workflows/reusable-package-age.yml@<sha>
+#
+# Do not change it here: change arauto's, then bring it here by a pull request, the same from the
+# "name:" line on (arauto's CI warns while they differ: checks/shared_workflows.py --public). See
+# arauto's README, "Shared workflows".
+name: package-age
+
+on:
+  workflow_call:
+    inputs:
+      sources:
+        description: 'Where the locks are, one per line: "uv <glob>", "pip <glob>" (requirements with ==), "npm <glob>" (package-lock.json) or "cargo <glob>"'
+        type: string
+        required: true
+      days:
+        description: The cooldown, in days
+        type: number
+        default: 7
+      runs-on:
+        description: 'Where the job runs: "vps" for the runners of the vps repository (private repositories only), or a GitHub machine'
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+jobs:
+  package-age:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Packages published at least ${{ inputs.days }} days ago
+        env:
+          BASE: origin/${{ github.base_ref || 'main' }}
+          SKIP_COOLDOWN: ${{ contains(github.event.pull_request.labels.*.name, 'skip-cooldown') }}
+          SOURCES: ${{ inputs.sources }}
+          DAYS: ${{ inputs.days }}
+        # -I: Python never imports from the checkout, where a json.py would take the standard one's place.
+        run: |
+          python3 -I - "$BASE" <<'PACKAGE_AGE_PY'
+          #!/usr/bin/env python3
+          """The 7-day cooldown of the packages a pull request brings (the shared package-age check).
+
+          Every file a pull request adds to a lock (a new package, another version, or a new file of the same
+          version) must have been published for at least DAYS (7) days: a compromised release is usually pulled
+          within hours or days. Dependabot's own cooldown holds back only the packages it updates on purpose,
+          not those that come along with them (jarvis#30: boto3 and botocore, 4 days old).
+
+          The date is the registry's (PyPI, npm, crates.io), looked up by the file's hash, not what the lock
+          says, which the pull request itself writes. A file the registry does not list, or a package from
+          anywhere else, fails: nobody can say how old it is.
+
+              package_age.py <base ref>   only the files that are not in the lock of <base ref>
+              package_age.py --all        every file (to look at them by hand)
+
+          The environment (the inputs of .github/workflows/reusable-package-age.yml):
+              SOURCES          the locks, one per line: "uv <glob>" (uv.lock), "pip <glob>" (requirements with
+                               ==), "npm <glob>" (package-lock.json, version 2 or 3) or "cargo <glob>" (Cargo.lock)
+              DAYS             the cooldown, 7 by default
+              SKIP_COOLDOWN    "true" (the pull request's "skip-cooldown" label, for an urgent fix the owner
+                               decided): a young package is a warning; one without a date still fails
+
+          In a requirements file, a package without hashes is as old as its version's newest file on PyPI, the
+          one pip may take; one without "==", or another index (--index-url...), is only a warning: what will
+          be installed is not written there.
+
+          A Dependabot security update waits too: the label is how the owner lets it through at once.
+
+          Runs on the runner's own python3 (3.12 on ubuntu-24.04): nothing newer than 3.12 here. The source of
+          the copy embedded in reusable-package-age.yml (checks/shared_workflows.py keeps them equal).
+          """
+
+          import base64
+          import concurrent.futures
+          import datetime
+          import functools
+          import glob
+          import http.client
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          import tomllib
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          PYPI, NPM, CRATES = "PyPI", "npm", "crates.io"
+          LOCAL = ("editable", "virtual", "directory", "path")  # uv's: the repository's own packages
+          ANY = "any"  # instead of a hash: whichever file of the version
+          PINNED = re.compile(r"([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*==\s*([\w.!+-]+)\s*(?:[;\s]|$)")
+          BRASILIA = datetime.timezone(datetime.timedelta(hours=-3))
+          NAMED = 5  # young packages named in the summary; the others are counted
+
+
+          class Settings:
+              def __init__(self, env):
+                  self.sources = parse_sources(env.get("SOURCES", ""))
+                  self.days = int(env.get("DAYS") or 7)
+                  self.skip = env.get("SKIP_COOLDOWN", "false").lower() == "true"
+
+
+          def parse_sources(text):
+              """[(kind, glob)] from the SOURCES lines."""
+              out = []
+              for number, raw in enumerate(text.splitlines(), 1):
+                  parts = raw.split("#", 1)[0].split()
+                  if not parts:
+                      continue
+                  if parts[0] not in READERS or len(parts) != 2:
+                      kinds = ", ".join(f"'{kind} <glob>'" for kind in READERS)
+                      raise ValueError(f"SOURCES line {number}: {raw.strip()!r} is not one of {kinds}")
+                  out.append((parts[0], parts[1]))
+              if not out:
+                  raise ValueError("SOURCES is empty: say where the locks are")
+              return out
+
+
+          # Each reader gives {(registry, name, version, where, hash)} of a lock's text; `where` is "" when the
+          # package is from that registry, else where it comes from. A package without a hash is there with "".
+
+
+          def uv_files(text):
+              out = set()
+              for package in tomllib.loads(text).get("package", []):
+                  source = package.get("source", {})
+                  if any(kind in source for kind in LOCAL):
+                      continue
+                  kind, place = next(iter(source.items()), ("source", "unknown"))
+                  ours = kind == "registry" and str(place).rstrip("/") == "https://pypi.org/simple"
+                  files = package.get("wheels", []) + ([package["sdist"]] if "sdist" in package else [])
+                  for digest in {str(f.get("hash", "")).removeprefix("sha256:") for f in files} or {""}:
+                      where = "" if ours else f"{kind} {place}"
+                      out.add((PYPI, package["name"], package.get("version", ""), where, digest))
+              return out
+
+
+          def requirement_lines(text):
+              """The packages' lines, without comments, options (-r, --index-url) and line continuations."""
+              joined, part = [], ""
+              for line in text.splitlines():
+                  comment = line.lstrip().startswith("#")
+                  if line.endswith("\\") and not comment:
+                      part += line[:-1] + " "
+                      continue
+                  joined.append(part + ("" if comment else line))  # as pip: a comment or an empty line ends it too
+                  part = ""
+              joined.append(part)
+              lines = (re.sub(r"\s#.*$", "", line).strip() for line in joined)
+              return [line for line in lines if line and not line.startswith("-")]
+
+
+          def pip_files(text):
+              out = set()
+              for line in requirement_lines(text):
+                  if "://" in line:
+                      out.add((PYPI, line.split()[0], "", f"a URL ({line})", ""))
+                  elif pinned := PINNED.match(line):
+                      name = re.sub(r"[-_.]+", "-", pinned[1]).lower()
+                      hashes = re.findall(r"--hash=sha256:([0-9a-f]+)", line) or [ANY]
+                      out |= {(PYPI, name, pinned[2], "", digest) for digest in hashes}
+              return out
+
+
+          def unpinned(text):
+              """The lines whose package, and so its age, is not known: without a version, or from elsewhere."""
+              loose = {line for line in requirement_lines(text) if "://" not in line and not PINNED.match(line)}
+              elsewhere = r"^\s*((?:-e|-i|-f|--editable|--index-url|--extra-index-url|--find-links)[ =].*?)\s*$"
+              return loose | set(re.findall(elsewhere, text, re.M))
+
+
+          def npm_files(text):
+              lock = json.loads(text)
+              if "packages" not in lock:
+                  raise ValueError("this package-lock.json is of version 1: npm 7 or newer writes the one read here")
+              out = set()
+              for path, package in lock["packages"].items():
+                  # Not the repository's own packages, nor those inside another's file (its hash covers them).
+                  if "node_modules/" not in path or package.get("link") or package.get("inBundle"):
+                      continue
+                  name = package.get("name") or path.rpartition("node_modules/")[2]
+                  resolved = package.get("resolved", "")
+                  ours = not resolved or resolved.startswith("https://registry.npmjs.org/")
+                  for digest in package.get("integrity", "").split() or [""]:
+                      out.add((NPM, name, package.get("version", ""), "" if ours else resolved, digest))
+              return out
+
+
+          def cargo_files(text):
+              out = set()
+              for package in tomllib.loads(text).get("package", []):
+                  source = package.get("source")
+                  if source:  # without it: the repository's own
+                      where = "" if source == "registry+https://github.com/rust-lang/crates.io-index" else source
+                      out.add((CRATES, package["name"], package["version"], where, package.get("checksum", "")))
+              return out
+
+
+          READERS = {"uv": uv_files, "pip": pip_files, "npm": npm_files, "cargo": cargo_files}
+
+
+          def at(ref, path):
+              """The file at <ref> ("" when it did not exist there)."""
+              result = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, text=True)
+              return result.stdout if result.returncode == 0 else ""
+
+
+          def wanted_files(base, settings, root=".", read_base=at):
+              """({(registry, name, version, where): {hash}}, {unpinned requirement}): all of them (base "--all")
+              or those not in the base."""
+              wanted, loose = {}, set()
+              for kind, pattern in settings.sources:
+                  paths = sorted(glob.glob(pattern, root_dir=root, recursive=True, include_hidden=True))
+                  if not paths:
+                      raise ValueError(f"no file is {pattern!r}: nothing would be checked")
+                  for path in paths:
+                      with open(os.path.join(root, path), encoding="utf-8") as f:
+                          text = f.read()
+                      before = "" if base == "--all" else read_base(base, path)
+                      try:
+                          now = READERS[kind](text)
+                          if before and not (kind == "npm" and "packages" not in json.loads(before)):
+                              now -= READERS[kind](before)  # a base of version 1 is not read: all of it is new
+                      except (ValueError, KeyError, TypeError, AttributeError) as error:
+                          raise ValueError(f"{path} could not be read as {kind}: {error}") from None
+                      for *package, digest in now:
+                          wanted.setdefault(tuple(package), set()).add(digest)
+                      if kind == "pip":
+                          loose |= unpinned(text) - unpinned(before)
+              return wanted, loose
+
+
+          def fetch(url):
+              """The text at the URL, or None when the registry does not have it."""
+              request = urllib.request.Request(url, headers={"User-Agent": "package-age-check"})
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return response.read().decode()
+                  except urllib.error.HTTPError as error:
+                      if error.code in (404, 410, 451):
+                          return None
+                      if attempt == 2:
+                          raise
+                  except (OSError, http.client.HTTPException):  # also an answer cut short
+                      if attempt == 2:
+                          raise
+                  time.sleep(2 * (attempt + 1))
+
+
+          def quoted(text, safe=""):
+              return urllib.parse.quote(text, safe=safe)
+
+
+          def when(text):
+              return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+          # Each registry: {hash: when it was published} of a version's files, or None when it has no such version.
+
+
+          def pypi(name, version):
+              text = fetch(f"https://pypi.org/pypi/{quoted(name)}/{quoted(version)}/json")
+              if text is None:
+                  return None
+              return {f["digests"]["sha256"]: when(f["upload_time_iso_8601"]) for f in json.loads(text)["urls"]}
+
+
+          @functools.lru_cache(maxsize=16)
+          def npm_page(name):
+              """Every version of the package: one page, of some MB for a few."""
+              return json.loads(fetch(f"https://registry.npmjs.org/{quoted(name, '@')}") or "{}")
+
+
+          def npm(name, version):
+              record = npm_page(name)
+              if version not in record.get("versions", {}):
+                  return None
+              dist, date = record["versions"][version]["dist"], when(record["time"][version])
+              hashes = dist.get("integrity", "").split()
+              if dist.get("shasum"):
+                  hashes.append("sha1-" + base64.b64encode(bytes.fromhex(dist["shasum"])).decode())
+              return dict.fromkeys(hashes, date)
+
+
+          def crates(name, version):
+              low = name.lower()
+              folder = f"{len(low)}" if len(low) < 3 else f"3/{low[0]}" if len(low) == 3 else f"{low[:2]}/{low[2:4]}"
+              for line in (fetch(f"https://index.crates.io/{folder}/{quoted(low)}") or "").splitlines():
+                  record = json.loads(line)
+                  if record["vers"] == version:
+                      if not record.get("pubtime"):
+                          raise RuntimeError("crates.io does not say when it was published")
+                      return {record["cksum"]: when(record["pubtime"])}
+              return None
+
+
+          REGISTRIES = {PYPI: pypi, NPM: npm, CRATES: crates}
+
+
+          def lookup(registry, name, version):
+              return REGISTRIES[registry](name, version)
+
+
+          def published(package, digests, find=lookup):
+              """When the newest of these files was published."""
+              registry, name, version, where = package
+              if where:
+                  raise RuntimeError(f"it comes from {where}, not {registry}: its age is not known")
+              dates = find(registry, name, version)
+              if not dates:
+                  raise RuntimeError(f"{registry} does not have this version (removed?)")
+              if ANY in digests:
+                  return max(dates.values())
+              if missing := digests - set(dates):
+                  raise RuntimeError(f"{registry} does not list {len(missing)} of its files in the lock")
+              return max(dates[digest] for digest in digests)
+
+
+          def shown(text):
+              """What the pull request writes, for the log: never with the words Arauto's review looks for."""
+              return re.sub(r"cooldown\s+ends", "cooldown-ends", " ".join(str(text).split()), flags=re.I)
+
+
+          def cooldown_end(when, days):
+              """The end of the cooldown, up to the next whole minute."""
+              end = when + datetime.timedelta(days=days)
+              whole = end.replace(second=0, microsecond=0)
+              return whole if whole == end else whole + datetime.timedelta(minutes=1)
+
+
+          def summary(young, end, settings, failed):
+              """The line for all the young packages. Arauto's review reads "cooldown ends <date> UTC" as "only
+              the wait is missing", so it says that only then: not with the label, nor with another failure."""
+              until = f"{end:%Y-%m-%d %H:%M} UTC ({end.astimezone(BRASILIA):%d/%m %H:%M} in Brasília)"
+              names = ", ".join(young[:NAMED]) + (f" and {len(young) - NAMED} more" if len(young) > NAMED else "")
+              line = f"younger than {settings.days} days: {names}"
+              if settings.skip:
+                  return f"::warning::{line}, until {until} (skipped: skip-cooldown label)"
+              if failed:
+                  return f"::error::{line}, until {until}; waiting does not solve the other errors above"
+              return (
+                  f"::error::{line}; the {settings.days}-day cooldown ends {until}: merge after it, once this "
+                  "check has run again and is green"
+              )
+
+
+          def main(argv=None, env=None, now=None, find=lookup, root=".", read_base=at):
+              argv = sys.argv[1:] if argv is None else argv
+              if len(argv) != 1:
+                  print(__doc__)
+                  return 2
+              try:
+                  settings = Settings(os.environ if env is None else env)
+                  wanted, loose = wanted_files(argv[0], settings, root, read_base)
+              except ValueError as error:
+                  print(f"::error::{shown(error)}")
+                  return 2
+              now = now or datetime.datetime.now(datetime.UTC)
+              for line in sorted(loose):
+                  print(f"::warning::{shown(line)}: the age of what this installs is not known")
+              if not wanted:
+                  print("No new or changed package.")
+              failed, young, ends = False, [], []
+              with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                  looked = {p: pool.submit(published, p, wanted[p], find) for p in sorted(wanted)}
+              for package, future in looked.items():
+                  label = shown(f"{package[1]} {package[2]}")
+                  try:
+                      when = future.result()
+                  except Exception as error:  # noqa: BLE001 (any failure is a failed check)
+                      print(f"::error::{label}: {shown(error)}")
+                      failed = True
+                      continue
+                  end = cooldown_end(when, settings.days)
+                  is_young = now < end
+                  print(f"{'young' if is_young else 'ok'} {label}: published {when:%Y-%m-%d %H:%M} UTC")
+                  if is_young:
+                      young.append(label)
+                      ends.append(end)
+              if young:
+                  print(summary(young, max(ends), settings, failed))
+              return 1 if failed or (young and not settings.skip) else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PACKAGE_AGE_PY

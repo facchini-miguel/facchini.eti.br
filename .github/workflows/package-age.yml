@@ -1,0 +1,18 @@
+# The 7-day cooldown of the packages a pull request brings, also those that come along with an update:
+# this repository's own copy of the shared check. When it is over, run the check again ("Re-run failed
+# jobs"). The "skip-cooldown" label turns a young package into a warning.
+name: Package age
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  package-age:
+    uses: ./.github/workflows/reusable-package-age.yml
+    with:
+      sources: |
+        pip requirements.txt
