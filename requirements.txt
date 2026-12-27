@@ -1,3 +1,5 @@
 jinja2==3.1.6
 pyyaml==6.0.4
 qrcode==8.2
+# Of jinja2, pinned too: without a version each build would take the newest one, outside the 7-day wait.
+markupsafe==3.0.4
